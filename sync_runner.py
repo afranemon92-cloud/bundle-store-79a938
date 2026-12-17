@@ -543,10 +543,18 @@ def build_hls_stream(src: str, probe: dict, outdir: str):
             n += 1
         used_codes.add(code)
         vtt_p = os.path.join(outdir, "subs", f"{code}.vtt")
+        ass_p = os.path.join(outdir, "subs", f"{code}.ass")
         sub_m3u8 = os.path.join(outdir, "subs", f"{code}.m3u8")
+        is_ass_src = sc in ("ass", "ssa")
         try:
             run_cmd(["ffmpeg", "-y", "-i", src, "-map", f"0:{s['index']}", "-c:s", "webvtt", vtt_p], timeout=600)
+            if is_ass_src:
+                try:
+                    run_cmd(["ffmpeg", "-y", "-i", src, "-map", f"0:{s['index']}", "-c:s", "copy", ass_p], timeout=600)
+                except Exception:
+                    pass
             if os.path.isfile(vtt_p) and os.path.getsize(vtt_p) >= 10:
+                has_ass = is_ass_src and os.path.isfile(ass_p) and os.path.getsize(ass_p) >= 10
                 sub_dur = max(1, int(round(duration))) if duration > 0 else 3600
                 with open(sub_m3u8, "w", encoding="utf-8") as mf:
                     mf.write(
@@ -555,7 +563,14 @@ def build_hls_stream(src: str, probe: dict, outdir: str):
                         "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
                         f"#EXTINF:{sub_dur:.3f},\n{code}.vtt\n#EXT-X-ENDLIST\n"
                     )
-                sub_tracks.append({"code": code, "language": lang, "label": str(lbl)[:60], "source": "embedded"})
+                sub_tracks.append({
+                    "code": code,
+                    "language": lang,
+                    "label": str(lbl)[:60],
+                    "source": "embedded",
+                    "format": "ass" if has_ass else "vtt",
+                    "hasAss": has_ass,
+                })
             else:
                 sub_tracks.append({"language": lang, "label": str(lbl)[:60], "source": "failed"})
         except Exception:
