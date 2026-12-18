@@ -299,8 +299,8 @@ def send_img_callback(job: dict, folder_uid: str, up_json: dict, expected_count:
 
 def generate_posters_and_shots(job: dict, src: str, duration: float, work_dir: str):
     num_frames = 25
-    start_t = max(duration * 0.02, 1.0) if duration > 10 else 0.0
-    end_t = duration * 0.98 if duration > 10 else duration
+    start_t = max(duration * 0.08, 10.0) if duration > 120 else (max(duration * 0.05, 1.0) if duration > 10 else 0.0)
+    end_t = duration * 0.85 if duration > 120 else (duration * 0.90 if duration > 10 else duration)
     interval = (end_t - start_t) / (num_frames - 1) if num_frames > 1 else 0
 
     frames = []
