@@ -121,13 +121,93 @@ def _fetch_via_drive_api(fid: str, target: str, token: str):
                     f.write(chunk)
 
 
+def _verify_media_file(target: str):
+    if not os.path.isfile(target) or os.path.getsize(target) < 100_000:
+        raise RuntimeError("Downloaded file missing or too small")
+    with open(target, "rb") as f:
+        hdr = f.read(32).lower()
+    if b"<html" in hdr or b"<!doctype" in hdr:
+        raise RuntimeError("Downloaded HTML instead of binary media")
+
+
+def _download_from_mhb_resolver(job: dict, target: str, work_dir: str, client_id: str, client_secret: str) -> str:
+    backup_id = (job.get("backup_id") or "").strip()
+    if not backup_id:
+        raise RuntimeError("No backup_id available for MHB resolver")
+    resolver_url = (job.get("mhb_resolver_url") or "https://new.driveshare.top/api/v1/resolve").strip()
+    api_key = (job.get("mhb_api_key") or "api001_409ab1cf0b0b3894ce46b15c96b20e8c").strip()
+    dl_worker = (job.get("dl_worker_url") or "").strip()
+    refresh_token = (job.get("drive_refresh_token") or "").strip()
+
+    candidates = []
+    fb_drive_id = None
+    for base_url in list(dict.fromkeys([resolver_url, "https://new.driveshare.top/api/v1/resolve", "https://mhbcloud.xyz/api/v1/resolve"])):
+        if not base_url:
+            continue
+        try:
+            r_res = requests.get(base_url, params={"api_key": api_key, "url": backup_id}, timeout=15)
+            if r_res.status_code == 200:
+                r_data = r_res.json()
+                if not fb_drive_id and r_data.get("drive_id"):
+                    fb_drive_id = str(r_data["drive_id"]).strip()
+                links = r_data.get("links") or {}
+                r2_u = links.get("r2") or ((links.get("r2_links") or [None])[0] if isinstance(links.get("r2_links"), list) else None)
+                for lbl, cand_u in (("r2", r2_u), ("cfworker", links.get("cfworker_link")), ("gpmc", links.get("gpmc_link"))):
+                    if cand_u and cand_u not in [c[1] for c in candidates]:
+                        candidates.append((lbl, cand_u))
+                if candidates or fb_drive_id:
+                    break
+        except Exception as re_err:
+            log(f"MHB resolver warning ({base_url}): {re_err}")
+
+    last_err = RuntimeError(f"MHB resolver returned no downloadable links for {backup_id}")
+    for lbl, cand_u in candidates:
+        try:
+            if os.path.exists(target):
+                os.remove(target)
+            log(f"[MHB Fallback] Trying {lbl} link for {backup_id}...")
+            run_cmd([
+                "aria2c", "-x", "16", "-s", "16", "-k", "1M",
+                "--check-certificate=false", "--file-allocation=none",
+                "--console-log-level=error", "-d", work_dir, "-o", "input", cand_u,
+            ])
+            _verify_media_file(target)
+            return target
+        except Exception as ce:
+            last_err = ce
+            log(f"[MHB Fallback] {lbl} failed: {ce}")
+
+    if fb_drive_id:
+        try:
+            if os.path.exists(target):
+                os.remove(target)
+            log(f"[MHB Fallback] Trying Drive ({fb_drive_id})...")
+            try:
+                if dl_worker:
+                    _fetch_via_proxy(fb_drive_id, target, dl_worker)
+                else:
+                    raise RuntimeError("skip proxy")
+            except Exception:
+                token = get_drive_token(client_id, client_secret, refresh_token)
+                _fetch_via_drive_api(fb_drive_id, target, token)
+            _verify_media_file(target)
+            return target
+        except Exception as ge:
+            last_err = ge
+
+    raise last_err
+
+
 def download_source(job: dict, work_dir: str, client_id: str, client_secret: str) -> str:
     target = os.path.join(work_dir, "input")
     url = job.get("source_url") or ""
     fid = _extract_fid(url)
     dl_worker = (job.get("dl_worker_url") or "").strip()
     refresh_token = (job.get("drive_refresh_token") or "").strip()
+    reprocess_mode = (job.get("reprocess_mode") or "").strip().lower()
+    backup_id = (job.get("backup_id") or "").strip()
 
+    first_err = None
     for attempt in range(3):
         try:
             if os.path.exists(target):
@@ -153,19 +233,19 @@ def download_source(job: dict, work_dir: str, client_id: str, client_secret: str
             else:
                 raise RuntimeError("Unsupported source URL")
 
-            if not os.path.isfile(target) or os.path.getsize(target) < 100_000:
-                raise RuntimeError("Downloaded file missing or too small")
-            with open(target, "rb") as f:
-                hdr = f.read(32).lower()
-            if b"<html" in hdr or b"<!doctype" in hdr:
-                raise RuntimeError("Downloaded HTML instead of binary media")
+            _verify_media_file(target)
             return target
         except Exception as e:
+            first_err = e
             log(f"Download attempt {attempt + 1} failed: {e}")
-            if attempt == 2:
-                raise
-            time.sleep(5 * (attempt + 1))
-    raise RuntimeError("Download failed")
+            if attempt < 2:
+                time.sleep(5 * (attempt + 1))
+
+    if reprocess_mode != "original" and backup_id:
+        log(f"[MHB Fallback] Original link failed; resolving MHB backup ({backup_id})...")
+        return _download_from_mhb_resolver(job, target, work_dir, client_id, client_secret)
+
+    raise first_err or RuntimeError("Download failed")
 
 
 def probe_media(src: str) -> dict:
@@ -323,9 +403,37 @@ def generate_posters_and_shots(job: dict, src: str, duration: float, work_dir: s
 
     max_shots = 8
     if len(frames) <= max_shots:
-        shot_frames = list(frames)
+        shot_indices = list(range(len(frames)))
     else:
-        shot_frames = [frames[round(k * (len(frames) - 1) / (max_shots - 1))] for k in range(max_shots)]
+        shot_indices = [round(k * (len(frames) - 1) / (max_shots - 1)) for k in range(max_shots)]
+
+    shot_frames = []
+    for k, fi in enumerate(shot_indices):
+        base_fp = frames[fi]
+        t_shot = start_t + interval * fi
+        burst_dir = os.path.join(work_dir, f"_burst_{k:02d}")
+        os.makedirs(burst_dir, exist_ok=True)
+        best_fp = base_fp
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-ss", str(t_shot), "-t", "1.25", "-i", src,
+                 "-vf", "fps=4,scale='min(1280,iw)':-2", "-q:v", "2",
+                 os.path.join(burst_dir, "c_%02d.jpg")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+            )
+            cands = [os.path.join(burst_dir, fn) for fn in os.listdir(burst_dir) if fn.endswith(".jpg")]
+            cands = [p for p in cands if os.path.getsize(p) > 1000]
+            if cands:
+                # At fixed -q:v 2, sharper/detailed non-blurry frames have larger JPEG byte size
+                sharpest = max(cands, key=lambda p: os.path.getsize(p))
+                sharp_out = os.path.join(work_dir, f"_sharp_{k:02d}.jpg")
+                shutil.copy2(sharpest, sharp_out)
+                best_fp = sharp_out
+        except Exception:
+            pass
+        finally:
+            shutil.rmtree(burst_dir, ignore_errors=True)
+        shot_frames.append(best_fp)
 
     while len(frames) < num_frames:
         frames.append(frames[-1])
@@ -346,12 +454,13 @@ def generate_posters_and_shots(job: dict, src: str, duration: float, work_dir: s
         try:
             headers = {"X-API-Key": img_key}
             title = job.get("title") or "Thumbnails"
+            safe_title = title[:95].strip()
             if folder_uid:
                 _cleanup_remote_shots(img_endpoint, img_key, folder_uid)
             else:
                 cr = requests.post(
                     f"{img_endpoint}?action=create_folder",
-                    data={"name": title, "description": f"Snapshots for {title}", "is_public": 0},
+                    data={"name": safe_title, "description": f"Snapshots for {safe_title}", "is_public": 0},
                     headers=headers, timeout=25,
                 )
                 if cr.status_code == 200:
@@ -360,32 +469,35 @@ def generate_posters_and_shots(job: dict, src: str, duration: float, work_dir: s
 
             if folder_uid:
                 prefix = _clean_prefix(title)
-                open_fps, files = [], []
-                for idx, fp in enumerate(shot_frames):
-                    if os.path.exists(fp):
-                        f = open(fp, "rb")
-                        open_fps.append(f)
-                        files.append(("images[]", (f"{prefix}_shot_{idx + 1:02d}.jpg", f, "image/jpeg")))
-                try:
-                    up_res = requests.post(
-                        f"{img_endpoint}?action=upload",
-                        data={"folder_id": folder_uid},
-                        files=files, headers=headers, timeout=90,
-                    )
-                    if up_res.status_code == 200:
-                        up_json = up_res.json()
-                        if int(up_json.get("total_uploaded") or 0) >= len(shot_frames):
-                            send_img_callback(job, folder_uid, up_json, len(shot_frames))
-                finally:
-                    for f in open_fps:
-                        try:
-                            f.close()
-                        except Exception:
-                            pass
+                for attempt in range(2):
+                    open_fps, files = [], []
+                    for idx, fp in enumerate(shot_frames):
+                        if os.path.exists(fp):
+                            f = open(fp, "rb")
+                            open_fps.append(f)
+                            files.append(("images[]", (f"{prefix}_shot_{idx + 1:02d}.jpg", f, "image/jpeg")))
+                    try:
+                        up_res = requests.post(
+                            f"{img_endpoint}?action=upload",
+                            data={"folder_id": folder_uid},
+                            files=files, headers=headers, timeout=90,
+                        )
+                        if up_res.status_code == 200:
+                            up_json = up_res.json()
+                            if int(up_json.get("total_uploaded") or 0) >= len(shot_frames):
+                                send_img_callback(job, folder_uid, up_json, len(shot_frames))
+                                break
+                    finally:
+                        for f in open_fps:
+                            try:
+                                f.close()
+                            except Exception:
+                                pass
+                    time.sleep(2)
         except Exception as ie:
             log(f"Image snapshot upload warning: {ie}")
 
-    for fp in set(frames):
+    for fp in set(frames + shot_frames):
         try:
             os.remove(fp)
         except Exception:
